@@ -32,6 +32,7 @@ jobs:
             Sources/main.swift \
             -o Payload/DSH.app/DSH
           cp Info.plist Payload/DSH.app/Info.plist
+          cp Icon-*.png Payload/DSH.app/
           plutil -lint Payload/DSH.app/Info.plist
           /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" Payload/DSH.app/Info.plist
           codesign -f -s - Payload/DSH.app
