@@ -1,0 +1,65 @@
+name: build-ipa
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build unsigned app
+        run: |
+          set -euxo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p Payload/DSH.app
+          xcrun --sdk iphoneos swiftc \
+            -O -whole-module-optimization \
+            -target arm64-apple-ios14.0 \
+            -sdk "$SDK" \
+            -framework UIKit -framework WebKit \
+            Sources/main.swift \
+            -o Payload/DSH.app/DSH
+          cp Info.plist Payload/DSH.app/Info.plist
+          plutil -lint Payload/DSH.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" Payload/DSH.app/Info.plist
+          codesign -f -s - Payload/DSH.app
+          codesign -dv Payload/DSH.app 2>&1 | head -5
+          # 核对二进制里的最低系统版本
+          vtool -show-build Payload/DSH.app/DSH
+
+      - name: Package
+        run: |
+          set -euxo pipefail
+          rm -f DSH.ipa DSH.tipa
+          zip -qry DSH.ipa Payload
+          cp DSH.ipa DSH.tipa
+          ls -lh DSH.ipa DSH.tipa
+          shasum -a 256 DSH.ipa | tee sha256.txt
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: DSH shell v1.0.${{ github.run_number }}
+          body: |
+            iOS 14+ 的 DSH 客户端壳（WKWebView）。
+            首次启动填网关地址，例如 `http://192.168.1.20:3081`。
+            未签名，用 TrollStore 直接装（.ipa 或 .tipa 都行）。
+          files: |
+            DSH.ipa
+            DSH.tipa
+            sha256.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
