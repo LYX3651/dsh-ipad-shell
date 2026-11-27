@@ -1,16 +1,59 @@
 import UIKit
 import WebKit
+import LocalAuthentication
+import Security
 
-// MARK: - 存储
+// MARK: - Keychain
 
-final class Store {
-    static let key = "dsh.server.base"
+enum Keychain {
+    static func set(_ value: String, for key: String) {
+        let data = Data(value.utf8)
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "io.github.lyx3651.dshshell",
+            kSecAttrAccount as String: key
+        ]
+        SecItemDelete(q as CFDictionary)
+        var add = q
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    static func get(_ key: String) -> String? {
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "io.github.lyx3651.dshshell",
+            kSecAttrAccount as String: key,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
+              let data = out as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func delete(_ key: String) {
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "io.github.lyx3651.dshshell",
+            kSecAttrAccount as String: key
+        ]
+        SecItemDelete(q as CFDictionary)
+    }
+}
+
+// MARK: - 配置
+
+enum Config {
     static var base: String? {
-        get { UserDefaults.standard.string(forKey: key) }
-        set {
-            if let v = newValue { UserDefaults.standard.set(v, forKey: key) }
-            else { UserDefaults.standard.removeObject(forKey: key) }
-        }
+        get { Keychain.get("base") }
+        set { if let v = newValue { Keychain.set(v, forKey: "base") } else { Keychain.delete("base") } }
+    }
+    static var password: String? {
+        get { Keychain.get("password") }
+        set { if let v = newValue { Keychain.set(v, forKey: "password") } else { Keychain.delete("password") } }
     }
     static func normalize(_ raw: String) -> URL? {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -24,18 +67,186 @@ final class Store {
     }
 }
 
+// MARK: - 生物识别 / 设备密码
+
+enum Gate {
+    /// Face ID / Touch ID / 设备密码，任一通过即可。
+    static func unlock(reason: String, done: @escaping (Bool) -> Void) {
+        let ctx = LAContext()
+        ctx.localizedFallbackTitle = "用 iPad 密码"
+        ctx.localizedCancelTitle = "取消"
+        var err: NSError?
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
+            // 没设密码的设备不拦
+            done(true)
+            return
+        }
+        ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in
+            DispatchQueue.main.async { done(ok) }
+        }
+    }
+}
+
+// MARK: - 登录（拿网关 Cookie）
+
+final class GatewayLogin: NSObject, URLSessionDataDelegate {
+
+    private var done: ((Bool) -> Void)?
+    private var session: URLSession!
+    private var base: URL!
+    private var cookies: [HTTPCookie] = []
+
+    func run(base: URL, password: String, completion: @escaping (Bool) -> Void) {
+        self.base = base
+        self.done = completion
+        self.cookies = []
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+
+        var req = URLRequest(url: base.appendingPathComponent("login"))
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        let body = "password=" + (password.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")
+        req.httpBody = body.data(using: .utf8)
+        session.dataTask(with: req).resume()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        if let url = response.url {
+            let found = HTTPCookie.cookies(withResponseHeaderFields: response.allHeaderFields as? [String: String] ?? [:], for: url)
+            cookies.append(contentsOf: found)
+        }
+        completionHandler(nil) // 不跟随跳转，302 就够了
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+        if let url = task.response?.url, cookies.isEmpty {
+            let found = HTTPCookie.cookies(withResponseHeaderFields: (task.response as? HTTPURLResponse)?.allHeaderFields as? [String: String] ?? [:], for: url)
+            cookies.append(contentsOf: found)
+        }
+        let ok = (status == 302 || status == 303 || status == 200) && !cookies.isEmpty
+        persist(cookies) { _ in
+            DispatchQueue.main.async { self.done?(ok) }
+        }
+    }
+
+    private func persist(_ list: [HTTPCookie], completion: @escaping (Bool) -> Void) {
+        guard !list.isEmpty else { completion(false); return }
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        let group = DispatchGroup()
+        for c in list {
+            group.enter()
+            store.setCookie(c) { group.leave() }
+        }
+        group.notify(queue: .main) { completion(true) }
+    }
+}
+
+// MARK: - 启动闸门
+
+final class LaunchViewController: UIViewController {
+
+    private let logo = UILabel()
+    private let hint = UILabel()
+    private let spinner = UIActivityIndicatorView(style: .medium)
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(red: 0.043, green: 0.047, blue: 0.063, alpha: 1)
+
+        logo.text = "DSH"
+        logo.font = UIFont.systemFont(ofSize: 40, weight: .bold)
+        logo.textColor = .white
+        logo.translatesAutoresizingMaskIntoConstraints = false
+
+        hint.text = "正在验证…"
+        hint.font = UIFont.systemFont(ofSize: 13)
+        hint.textColor = UIColor(white: 0.55, alpha: 1)
+        hint.translatesAutoresizingMaskIntoConstraints = false
+
+        spinner.color = UIColor(white: 0.6, alpha: 1)
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+
+        view.addSubview(logo)
+        view.addSubview(spinner)
+        view.addSubview(hint)
+
+        NSLayoutConstraint.activate([
+            logo.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            logo.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -20),
+            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            spinner.topAnchor.constraint(equalTo: logo.bottomAnchor, constant: 22),
+            hint.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            hint.topAnchor.constraint(equalTo: spinner.bottomAnchor, constant: 10)
+        ])
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        spinner.startAnimating()
+        start()
+    }
+
+    private func start() {
+        guard let raw = Config.base, let url = Config.normalize(raw),
+              let pw = Config.password, !pw.isEmpty else {
+            showSetup(nil)
+            return
+        }
+        hint.text = "用 Face ID 或 iPad 密码解锁"
+        Gate.unlock(reason: "解锁 DSH") { ok in
+            guard ok else { self.showSetup(nil); return }
+            self.hint.text = "正在连接 \(url.host ?? "")…"
+            GatewayLogin().run(base: url, password: pw) { success in
+                if success {
+                    self.showWeb(url)
+                } else {
+                    self.showSetup("网关登录失败，检查地址或密码")
+                }
+            }
+        }
+    }
+
+    private func showWeb(_ url: URL) {
+        guard let window = view.window else { return }
+        let vc = WebViewController(base: url)
+        UIView.transition(with: window, duration: 0.3, options: .transitionCrossDissolve, animations: {
+            window.rootViewController = vc
+        }, completion: nil)
+    }
+
+    private func showSetup(_ message: String?) {
+        guard let window = view.window else { return }
+        let vc = SetupViewController()
+        vc.message = message
+        UIView.transition(with: window, duration: 0.3, options: .transitionCrossDissolve, animations: {
+            window.rootViewController = vc
+        }, completion: nil)
+    }
+}
+
 // MARK: - 首次配置
 
 final class SetupViewController: UIViewController, UITextFieldDelegate {
 
+    var message: String?
+
     private let field = UITextField()
+    private let pwField = UITextField()
     private let button = UIButton(type: .system)
     private let hint = UILabel()
+    private let errLabel = UILabel()
 
     override func viewDidLoad() {
         super.viewDidLoad()
 
-        view.backgroundColor = UIColor(red: 0.082, green: 0.082, blue: 0.090, alpha: 1)
+        view.backgroundColor = UIColor(red: 0.043, green: 0.047, blue: 0.063, alpha: 1)
 
         let title = UILabel()
         title.text = "DSH"
@@ -44,30 +255,23 @@ final class SetupViewController: UIViewController, UITextFieldDelegate {
         title.translatesAutoresizingMaskIntoConstraints = false
 
         let sub = UILabel()
-        sub.text = "填电脑上运行着的网关地址"
+        sub.text = "连一次，之后用 Face ID 或 iPad 密码解锁"
         sub.font = UIFont.systemFont(ofSize: 14)
         sub.textColor = UIColor(white: 0.62, alpha: 1)
         sub.translatesAutoresizingMaskIntoConstraints = false
 
-        field.placeholder = "http://192.168.1.20:3081"
-        field.text = Store.base
-        field.textColor = .white
-        field.backgroundColor = UIColor(red: 0.137, green: 0.137, blue: 0.141, alpha: 1)
-        field.layer.cornerRadius = 12
-        field.layer.borderWidth = 1
-        field.layer.borderColor = UIColor(white: 1, alpha: 0.10).cgColor
-        field.font = UIFont.monospacedSystemFont(ofSize: 15, weight: .regular)
+        style(field, placeholder: "http://192.168.1.20:3081")
+        field.text = Config.base
         field.keyboardType = .URL
         field.autocapitalizationType = .none
         field.autocorrectionType = .no
-        field.spellCheckingType = .no
-        field.returnKeyType = .go
         field.delegate = self
-        field.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 12, height: 1))
-        field.leftViewMode = .always
-        field.translatesAutoresizingMaskIntoConstraints = false
 
-        button.setTitle("连接", for: .normal)
+        style(pwField, placeholder: "网关访问密码")
+        pwField.isSecureTextEntry = true
+        pwField.delegate = self
+
+        button.setTitle("保存并连接", for: .normal)
         button.titleLabel?.font = UIFont.systemFont(ofSize: 16, weight: .semibold)
         button.setTitleColor(.white, for: .normal)
         button.backgroundColor = UIColor(red: 0.302, green: 0.420, blue: 0.996, alpha: 1)
@@ -75,66 +279,104 @@ final class SetupViewController: UIViewController, UITextFieldDelegate {
         button.addTarget(self, action: #selector(connect), for: .touchUpInside)
         button.translatesAutoresizingMaskIntoConstraints = false
 
-        hint.text = "同一 Wi-Fi 填电脑的局域网地址；在外面填隧道地址（https://…）。\n地址末尾不用带 /m，应用会自动加。"
+        errLabel.text = message
+        errLabel.numberOfLines = 0
+        errLabel.font = UIFont.systemFont(ofSize: 12)
+        errLabel.textColor = UIColor(red: 1, green: 0.45, blue: 0.45, alpha: 1)
+        errLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        hint.text = "地址填电脑上 start.js 打印的那个；密码在 gateway/gateway.log 里。\n两者都存在设备钥匙串，只在本机。"
         hint.numberOfLines = 0
         hint.font = UIFont.systemFont(ofSize: 12)
-        hint.textColor = UIColor(white: 0.48, alpha: 1)
+        hint.textColor = UIColor(white: 0.45, alpha: 1)
         hint.translatesAutoresizingMaskIntoConstraints = false
 
-        view.addSubview(title)
-        view.addSubview(sub)
-        view.addSubview(field)
-        view.addSubview(button)
-        view.addSubview(hint)
+        [title, sub, field, pwField, button, errLabel, hint].forEach { view.addSubview($0) }
 
         let g = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             title.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 24),
-            title.topAnchor.constraint(equalTo: g.topAnchor, constant: 72),
+            title.topAnchor.constraint(equalTo: g.topAnchor, constant: 64),
 
             sub.leadingAnchor.constraint(equalTo: title.leadingAnchor),
             sub.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 6),
 
             field.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 24),
             field.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -24),
-            field.topAnchor.constraint(equalTo: sub.bottomAnchor, constant: 28),
+            field.topAnchor.constraint(equalTo: sub.bottomAnchor, constant: 26),
             field.heightAnchor.constraint(equalToConstant: 48),
+
+            pwField.leadingAnchor.constraint(equalTo: field.leadingAnchor),
+            pwField.trailingAnchor.constraint(equalTo: field.trailingAnchor),
+            pwField.topAnchor.constraint(equalTo: field.bottomAnchor, constant: 10),
+            pwField.heightAnchor.constraint(equalToConstant: 48),
 
             button.leadingAnchor.constraint(equalTo: field.leadingAnchor),
             button.trailingAnchor.constraint(equalTo: field.trailingAnchor),
-            button.topAnchor.constraint(equalTo: field.bottomAnchor, constant: 12),
+            button.topAnchor.constraint(equalTo: pwField.bottomAnchor, constant: 14),
             button.heightAnchor.constraint(equalToConstant: 48),
+
+            errLabel.leadingAnchor.constraint(equalTo: field.leadingAnchor),
+            errLabel.trailingAnchor.constraint(equalTo: field.trailingAnchor),
+            errLabel.topAnchor.constraint(equalTo: button.bottomAnchor, constant: 12),
 
             hint.leadingAnchor.constraint(equalTo: field.leadingAnchor),
             hint.trailingAnchor.constraint(equalTo: field.trailingAnchor),
-            hint.topAnchor.constraint(equalTo: button.bottomAnchor, constant: 18)
+            hint.topAnchor.constraint(equalTo: errLabel.bottomAnchor, constant: 14)
         ])
     }
 
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        if (Store.base ?? "").isEmpty { field.becomeFirstResponder() }
+    private func style(_ tf: UITextField, placeholder: String) {
+        tf.placeholder = placeholder
+        tf.textColor = .white
+        tf.backgroundColor = UIColor(red: 0.11, green: 0.12, blue: 0.15, alpha: 1)
+        tf.layer.cornerRadius = 12
+        tf.layer.borderWidth = 1
+        tf.layer.borderColor = UIColor(white: 1, alpha: 0.10).cgColor
+        tf.font = UIFont.systemFont(ofSize: 15)
+        tf.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 12, height: 1))
+        tf.leftViewMode = .always
+        tf.translatesAutoresizingMaskIntoConstraints = false
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-        connect()
+        if textField === field { pwField.becomeFirstResponder() } else { connect() }
         return true
     }
 
     @objc private func connect() {
-        guard let url = Store.normalize(field.text ?? "") else {
-            let a = UIAlertController(title: "地址不对", message: "像 http://192.168.1.20:3081 这样填一个完整地址。", preferredStyle: .alert)
-            a.addAction(UIAlertAction(title: "好", style: .default, handler: nil))
-            present(a, animated: true, completion: nil)
+        guard let url = Config.normalize(field.text ?? "") else {
+            show("地址不对，像 http://192.168.1.20:3081 这样填")
+            return
+        }
+        let pw = (pwField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pw.isEmpty else {
+            show("密码不能为空")
             return
         }
         field.resignFirstResponder()
-        Store.base = url.absoluteString
-        guard let window = view.window else { return }
-        let vc = WebViewController(base: url)
-        UIView.transition(with: window, duration: 0.25, options: .transitionCrossDissolve, animations: {
-            window.rootViewController = vc
-        }, completion: nil)
+        pwField.resignFirstResponder()
+        button.isEnabled = false
+        button.setTitle("连接中…", for: .normal)
+
+        GatewayLogin().run(base: url, password: pw) { ok in
+            self.button.isEnabled = true
+            self.button.setTitle("保存并连接", for: .normal)
+            guard ok else {
+                self.show("登录失败：地址或密码不对，确认电脑上的服务还在跑")
+                return
+            }
+            Config.base = url.absoluteString
+            Config.password = pw
+            guard let window = self.view.window else { return }
+            UIView.transition(with: window, duration: 0.3, options: .transitionCrossDissolve, animations: {
+                window.rootViewController = WebViewController(base: url)
+            }, completion: nil)
+        }
+    }
+
+    private func show(_ text: String) {
+        errLabel.text = text
     }
 }
 
@@ -156,7 +398,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 0.082, green: 0.082, blue: 0.090, alpha: 1)
+        view.backgroundColor = UIColor(red: 0.043, green: 0.047, blue: 0.063, alpha: 1)
 
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
@@ -231,8 +473,14 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         let sheet = UIAlertController(title: base.absoluteString, message: nil, preferredStyle: .actionSheet)
         sheet.addAction(UIAlertAction(title: "刷新", style: .default, handler: { _ in self.webView.reload() }))
         sheet.addAction(UIAlertAction(title: "回到首页", style: .default, handler: { _ in self.load() }))
-        sheet.addAction(UIAlertAction(title: "重新设置地址", style: .destructive, handler: { _ in
-            Store.base = nil
+        sheet.addAction(UIAlertAction(title: "重新验证身份", style: .default, handler: { _ in
+            Gate.unlock(reason: "解锁 DSH") { ok in
+                if !ok { self.dismiss(animated: true, completion: nil) }
+            }
+        }))
+        sheet.addAction(UIAlertAction(title: "重新设置地址与密码", style: .destructive, handler: { _ in
+            Config.base = nil
+            Config.password = nil
             guard let window = self.view.window else { return }
             UIView.transition(with: window, duration: 0.25, options: .transitionCrossDissolve, animations: {
                 window.rootViewController = SetupViewController()
@@ -290,12 +538,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         let w = UIWindow(frame: UIScreen.main.bounds)
-        w.backgroundColor = UIColor(red: 0.082, green: 0.082, blue: 0.090, alpha: 1)
+        w.backgroundColor = UIColor(red: 0.043, green: 0.047, blue: 0.063, alpha: 1)
 
-        if let raw = Store.base, !raw.isEmpty, let url = URL(string: raw) {
-            w.rootViewController = WebViewController(base: url)
-        } else {
+        if Config.base == nil || Config.password == nil {
             w.rootViewController = SetupViewController()
+        } else {
+            w.rootViewController = LaunchViewController()
         }
         window = w
         w.makeKeyAndVisible()

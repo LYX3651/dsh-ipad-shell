@@ -69,6 +69,8 @@
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<key>NSFaceIDUsageDescription</key>
+	<string>用 Face ID 解锁 DSH，避免每次输入密码</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>连接同一网络里运行的 DSH 网关</string>
 </dict>

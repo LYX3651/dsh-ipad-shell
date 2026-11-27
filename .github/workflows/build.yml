@@ -28,7 +28,7 @@ jobs:
             -O -whole-module-optimization \
             -target arm64-apple-ios14.0 \
             -sdk "$SDK" \
-            -framework UIKit -framework WebKit \
+            -framework UIKit -framework WebKit -framework Security -framework LocalAuthentication \
             Sources/main.swift \
             -o Payload/DSH.app/DSH
           cp Info.plist Payload/DSH.app/Info.plist
