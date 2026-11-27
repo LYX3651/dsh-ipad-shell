@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+# 连推几次只保留最后一次构建，省 macOS 分钟数
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-15
@@ -32,6 +37,9 @@ jobs:
             Sources/main.swift \
             -o Payload/DSH.app/DSH
           cp Info.plist Payload/DSH.app/Info.plist
+          # 每次构建递增版本号，TrollStore 才能识别为更新
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" Payload/DSH.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0.${{ github.run_number }}" Payload/DSH.app/Info.plist
           cp Icon-*.png Payload/DSH.app/
           plutil -lint Payload/DSH.app/Info.plist
           /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" Payload/DSH.app/Info.plist
@@ -56,7 +64,7 @@ jobs:
           name: DSH shell v1.0.${{ github.run_number }}
           body: |
             iOS 14+ 的 DSH 客户端壳（WKWebView）。
-            首次启动填网关地址，例如 `http://192.168.1.20:3081`。
+            首次启动填网关地址（例如 `http://192.168.1.20:3081`），之后用 Face ID / iPad 密码解锁。
             未签名，用 TrollStore 直接装（.ipa 或 .tipa 都行）。
           files: |
             DSH.ipa
